@@ -7,7 +7,6 @@ While this repo implements its own HTTP server, a popular no_std Rust web server
 Instructions:
 
 - Follow the instructions at https://github.com/chrislattman/test-bare-metal-pico to install `picotool` if you haven't already
-- Run `rustup target add thumbv8m.main-none-eabihf`
 - You need to set the `WIFI_SSID` and `WIFI_PASSWORD` environment variables for this example to work
 
 To build application and run on board:
