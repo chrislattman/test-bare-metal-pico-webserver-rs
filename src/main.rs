@@ -174,133 +174,182 @@ async fn main_task(spawner: Spawner) {
     let mut client_message_bytes = [0; 1024];
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
-        socket.accept(PORT_NUMBER).await.unwrap();
-        socket.read(&mut client_message_bytes).await.unwrap();
-        let client_message = str::from_utf8(&client_message_bytes).unwrap();
-        let (request_line, _) = client_message.split_once("\r\n").unwrap();
-        // Only accepting HTTP GET requests
-        if !request_line.starts_with("GET") {
+        // Without a timeout, a client that connects and never sends anything
+        // would block this (single-connection) server forever
+        socket.set_timeout(Some(Duration::from_secs(10)));
+        if socket.accept(PORT_NUMBER).await.is_err() {
             continue;
         }
-        let mut req_line = String::<64>::new();
-        writeln!(req_line, "{}", request_line).unwrap();
-        serial.wait_connection().await;
-        serial.write_packet(req_line.as_bytes()).await.unwrap();
 
-        // Where a separate thread would have started:
+        // Errors only affect this connection; never panic, since the panic
+        // handler halts the whole board
+        let _ = serve(&mut socket, &mut serial, &mut client_message_bytes).await;
 
-        let mut server_message = [0; 512];
-        let mut content = [0; 128];
-
-        if let Ok(mut guard) = with_timeout(Duration::from_millis(10), MUTEX.lock()).await {
-            *guard += 1;
-        }
-
-        const REQUEST_LINE: &[u8; 17] = b"HTTP/1.1 200 OK\r\n";
-        const REQUEST_LINE_SIZE: usize = size_of_val(REQUEST_LINE);
-        server_message
-            .first_chunk_mut::<REQUEST_LINE_SIZE>()
-            .unwrap()
-            .copy_from_slice(REQUEST_LINE);
-
-        let (_, rest) = server_message
-            .split_first_chunk_mut::<REQUEST_LINE_SIZE>()
-            .unwrap();
-        const SERVER: &[u8; 31] = b"Server: Raspberry Pi Pico 2 W\r\n";
-        const SERVER_SIZE: usize = size_of_val(SERVER);
-        rest.first_chunk_mut::<SERVER_SIZE>()
-            .unwrap()
-            .copy_from_slice(SERVER);
-        let (_, rest) = rest.split_first_chunk_mut::<SERVER_SIZE>().unwrap();
-        const LAST_MODIFIED: &[u8; 46] = b"Last-Modified: Thu, 18 Mar 2026 05:35:18 GMT\r\n";
-        const LAST_MODIFIED_SIZE: usize = size_of_val(LAST_MODIFIED);
-        rest.first_chunk_mut::<LAST_MODIFIED_SIZE>()
-            .unwrap()
-            .copy_from_slice(LAST_MODIFIED);
-        let (_, rest) = rest.split_first_chunk_mut::<LAST_MODIFIED_SIZE>().unwrap();
-        const ACCEPT_RANGES: &[u8; 22] = b"Accept-Ranges: bytes\r\n";
-        const ACCEPT_RANGES_SIZE: usize = size_of_val(ACCEPT_RANGES);
-        rest.first_chunk_mut::<ACCEPT_RANGES_SIZE>()
-            .unwrap()
-            .copy_from_slice(ACCEPT_RANGES);
-
-        const CONTENT_INTRO: &[u8; 70] =
-            b"What's up? This server was written in no_std Rust. Your IP address is ";
-        const CONTENT_INTRO_SIZE: usize = size_of_val(CONTENT_INTRO);
-        content
-            .first_chunk_mut::<CONTENT_INTRO_SIZE>()
-            .unwrap()
-            .copy_from_slice(CONTENT_INTRO);
-
-        // VERY ANNOYING FORMATTING ISSUE, THANK YOU SO MUCH SMOLTCP
-        let mut endpoint = String::<16>::new();
-        write!(endpoint, "{}", socket.remote_endpoint().unwrap().addr).unwrap();
-
-        let mut ip_addr = String::<18>::new(); // 3 off due to null byte and \r\n
-        const IPADDR_SIZE: usize = 15;
-        write!(
-            ip_addr,
-            "{:<width$}\r\n",
-            endpoint.as_str(),
-            width = IPADDR_SIZE
-        )
-        .unwrap(); // adds padding spaces to fit
-        let (_, rest_content) = content
-            .split_first_chunk_mut::<CONTENT_INTRO_SIZE>()
-            .unwrap();
-        rest_content
-            .first_chunk_mut::<{ IPADDR_SIZE + 2 }>()
-            .unwrap()
-            .copy_from_slice(ip_addr.as_bytes());
-        const CONTENT_SIZE: usize = CONTENT_INTRO_SIZE + IPADDR_SIZE + 2;
-
-        let (_, rest) = rest.split_first_chunk_mut::<ACCEPT_RANGES_SIZE>().unwrap();
-        const CONTENT_LENGTH: &[u8; 16] = b"Content-Length: ";
-        const CONTENT_LENGTH_SIZE: usize = size_of_val(CONTENT_LENGTH);
-        rest.first_chunk_mut::<CONTENT_LENGTH_SIZE>()
-            .unwrap()
-            .copy_from_slice(CONTENT_LENGTH);
-        let (_, rest) = rest.split_first_chunk_mut::<CONTENT_LENGTH_SIZE>().unwrap();
-        let mut eighth = String::<4>::new(); // one off due to null byte
-        const CONTENT_LENGTH_NUM_SIZE: usize = 3;
-        write!(
-            eighth,
-            "{:<width$}",
-            CONTENT_SIZE,
-            width = CONTENT_LENGTH_NUM_SIZE
-        )
-        .unwrap(); // adds padding spaces to fit
-        rest.first_chunk_mut::<CONTENT_LENGTH_NUM_SIZE>()
-            .unwrap()
-            .copy_from_slice(eighth.as_bytes());
-        let (_, rest) = rest
-            .split_first_chunk_mut::<CONTENT_LENGTH_NUM_SIZE>()
-            .unwrap();
-        const CONTENT_TYPE: &[u8; 29] = b"\r\nContent-Type: text/html\r\n\r\n"; // including trailing \r\n's for convenience
-        const CONTENT_TYPE_SIZE: usize = size_of_val(CONTENT_TYPE);
-        rest.first_chunk_mut::<CONTENT_TYPE_SIZE>()
-            .unwrap()
-            .copy_from_slice(CONTENT_TYPE);
-        let (_, rest) = rest.split_first_chunk_mut::<CONTENT_TYPE_SIZE>().unwrap();
-        rest.first_chunk_mut::<CONTENT_SIZE>()
-            .unwrap()
-            .copy_from_slice(content.first_chunk::<CONTENT_SIZE>().unwrap());
-
-        const TOTAL_SIZE: usize = REQUEST_LINE_SIZE
-            + SERVER_SIZE
-            + LAST_MODIFIED_SIZE
-            + ACCEPT_RANGES_SIZE
-            + CONTENT_LENGTH_SIZE
-            + CONTENT_LENGTH_NUM_SIZE
-            + CONTENT_TYPE_SIZE
-            + CONTENT_SIZE;
-        socket
-            .write_all(server_message.first_chunk::<TOTAL_SIZE>().unwrap())
-            .await
-            .unwrap();
-        socket.flush().await.unwrap();
+        // Send FIN and wait for it to go out before the socket is dropped;
+        // if the peer is gone, reset the connection instead
         socket.close();
+        if !matches!(
+            with_timeout(Duration::from_secs(5), socket.flush()).await,
+            Ok(Ok(()))
+        ) {
+            socket.abort();
+        }
     }
+}
+
+/// Reads one request from `socket` and answers it. Any error just ends this
+/// connection; the caller closes the socket either way.
+async fn serve(
+    socket: &mut TcpSocket<'_>,
+    serial: &mut CdcAcmClass<'static, Driver<'static, USB>>,
+    client_message_bytes: &mut [u8],
+) -> Result<(), ()> {
+    let n = socket.read(client_message_bytes).await.map_err(|_| ())?;
+    if n == 0 {
+        return Err(());
+    }
+    // Only look at the bytes received for THIS request
+    let client_message = str::from_utf8(&client_message_bytes[..n]).map_err(|_| ())?;
+    let request_line = match client_message.split_once("\r\n") {
+        Some((request_line, _)) => request_line,
+        None => client_message,
+    };
+    // Only accepting HTTP GET requests
+    if !request_line.starts_with("GET") {
+        return Err(());
+    }
+
+    // Log the request line over USB serial, truncated to fit one 64-byte
+    // packet. Skip it when no terminal is attached instead of waiting for one,
+    // and don't let a stalled host block the server.
+    if serial.dtr() {
+        let mut end = request_line.len().min(63);
+        while !request_line.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut req_line = String::<64>::new();
+        let _ = writeln!(req_line, "{}", &request_line[..end]);
+        let _ = with_timeout(
+            Duration::from_millis(100),
+            serial.write_packet(req_line.as_bytes()),
+        )
+        .await;
+    }
+
+    // Where a separate thread would have started:
+
+    let mut server_message = [0; 512];
+    let mut content = [0; 128];
+
+    if let Ok(mut guard) = with_timeout(Duration::from_millis(10), MUTEX.lock()).await {
+        *guard += 1;
+    }
+
+    const REQUEST_LINE: &[u8; 17] = b"HTTP/1.1 200 OK\r\n";
+    const REQUEST_LINE_SIZE: usize = size_of_val(REQUEST_LINE);
+    server_message
+        .first_chunk_mut::<REQUEST_LINE_SIZE>()
+        .unwrap()
+        .copy_from_slice(REQUEST_LINE);
+
+    let (_, rest) = server_message
+        .split_first_chunk_mut::<REQUEST_LINE_SIZE>()
+        .unwrap();
+    const SERVER: &[u8; 31] = b"Server: Raspberry Pi Pico 2 W\r\n";
+    const SERVER_SIZE: usize = size_of_val(SERVER);
+    rest.first_chunk_mut::<SERVER_SIZE>()
+        .unwrap()
+        .copy_from_slice(SERVER);
+    let (_, rest) = rest.split_first_chunk_mut::<SERVER_SIZE>().unwrap();
+    const LAST_MODIFIED: &[u8; 46] = b"Last-Modified: Thu, 18 Mar 2026 05:35:18 GMT\r\n";
+    const LAST_MODIFIED_SIZE: usize = size_of_val(LAST_MODIFIED);
+    rest.first_chunk_mut::<LAST_MODIFIED_SIZE>()
+        .unwrap()
+        .copy_from_slice(LAST_MODIFIED);
+    let (_, rest) = rest.split_first_chunk_mut::<LAST_MODIFIED_SIZE>().unwrap();
+    const ACCEPT_RANGES: &[u8; 22] = b"Accept-Ranges: bytes\r\n";
+    const ACCEPT_RANGES_SIZE: usize = size_of_val(ACCEPT_RANGES);
+    rest.first_chunk_mut::<ACCEPT_RANGES_SIZE>()
+        .unwrap()
+        .copy_from_slice(ACCEPT_RANGES);
+
+    const CONTENT_INTRO: &[u8; 70] =
+        b"What's up? This server was written in no_std Rust. Your IP address is ";
+    const CONTENT_INTRO_SIZE: usize = size_of_val(CONTENT_INTRO);
+    content
+        .first_chunk_mut::<CONTENT_INTRO_SIZE>()
+        .unwrap()
+        .copy_from_slice(CONTENT_INTRO);
+
+    // VERY ANNOYING FORMATTING ISSUE, THANK YOU SO MUCH SMOLTCP
+    let mut endpoint = String::<16>::new();
+    let remote = socket.remote_endpoint().ok_or(())?;
+    write!(endpoint, "{}", remote.addr).map_err(|_| ())?;
+
+    let mut ip_addr = String::<18>::new(); // 3 off due to null byte and \r\n
+    const IPADDR_SIZE: usize = 15;
+    write!(
+        ip_addr,
+        "{:<width$}\r\n",
+        endpoint.as_str(),
+        width = IPADDR_SIZE
+    )
+    .unwrap(); // adds padding spaces to fit
+    let (_, rest_content) = content
+        .split_first_chunk_mut::<CONTENT_INTRO_SIZE>()
+        .unwrap();
+    rest_content
+        .first_chunk_mut::<{ IPADDR_SIZE + 2 }>()
+        .unwrap()
+        .copy_from_slice(ip_addr.as_bytes());
+    const CONTENT_SIZE: usize = CONTENT_INTRO_SIZE + IPADDR_SIZE + 2;
+
+    let (_, rest) = rest.split_first_chunk_mut::<ACCEPT_RANGES_SIZE>().unwrap();
+    const CONTENT_LENGTH: &[u8; 16] = b"Content-Length: ";
+    const CONTENT_LENGTH_SIZE: usize = size_of_val(CONTENT_LENGTH);
+    rest.first_chunk_mut::<CONTENT_LENGTH_SIZE>()
+        .unwrap()
+        .copy_from_slice(CONTENT_LENGTH);
+    let (_, rest) = rest.split_first_chunk_mut::<CONTENT_LENGTH_SIZE>().unwrap();
+    let mut eighth = String::<4>::new(); // one off due to null byte
+    const CONTENT_LENGTH_NUM_SIZE: usize = 3;
+    write!(
+        eighth,
+        "{:<width$}",
+        CONTENT_SIZE,
+        width = CONTENT_LENGTH_NUM_SIZE
+    )
+    .unwrap(); // adds padding spaces to fit
+    rest.first_chunk_mut::<CONTENT_LENGTH_NUM_SIZE>()
+        .unwrap()
+        .copy_from_slice(eighth.as_bytes());
+    let (_, rest) = rest
+        .split_first_chunk_mut::<CONTENT_LENGTH_NUM_SIZE>()
+        .unwrap();
+    const CONTENT_TYPE: &[u8; 29] = b"\r\nContent-Type: text/html\r\n\r\n"; // including trailing \r\n's for convenience
+    const CONTENT_TYPE_SIZE: usize = size_of_val(CONTENT_TYPE);
+    rest.first_chunk_mut::<CONTENT_TYPE_SIZE>()
+        .unwrap()
+        .copy_from_slice(CONTENT_TYPE);
+    let (_, rest) = rest.split_first_chunk_mut::<CONTENT_TYPE_SIZE>().unwrap();
+    rest.first_chunk_mut::<CONTENT_SIZE>()
+        .unwrap()
+        .copy_from_slice(content.first_chunk::<CONTENT_SIZE>().unwrap());
+
+    const TOTAL_SIZE: usize = REQUEST_LINE_SIZE
+        + SERVER_SIZE
+        + LAST_MODIFIED_SIZE
+        + ACCEPT_RANGES_SIZE
+        + CONTENT_LENGTH_SIZE
+        + CONTENT_LENGTH_NUM_SIZE
+        + CONTENT_TYPE_SIZE
+        + CONTENT_SIZE;
+    socket
+        .write_all(server_message.first_chunk::<TOTAL_SIZE>().unwrap())
+        .await
+        .map_err(|_| ())?;
+    socket.flush().await.map_err(|_| ())?;
+    Ok(())
 }
 
 #[panic_handler]
