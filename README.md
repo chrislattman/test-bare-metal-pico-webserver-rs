@@ -37,7 +37,14 @@ picotool reboot -u                         # back into BOOTSEL so the bootrom lo
 cargo run --release                        # picotool puts the firmware into partition A
 ```
 
-After this, upload `target/thumbv8m.main-none-eabihf/release/test-bare-metal-pico-rs-webserver` from the web page.
+After this, upload `target/thumbv8m.main-none-eabihf/release/test-bare-metal-pico-rs-webserver` from the web page,
+or with `curl` (same as submitting the form):
+
+```
+curl -F file=@target/thumbv8m.main-none-eabihf/release/test-bare-metal-pico-rs-webserver http://<board IP>:8080/upload
+curl http://<board IP>:8080/status.json    # after the reboot: check last_update
+```
+
 `cargo run --release` also still works, because picotool writes into the partition the bootrom picks.
 
 ### How it works
